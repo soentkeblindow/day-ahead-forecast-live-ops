@@ -19,6 +19,7 @@ from energy_price_forecast.ops.nwp_reconstruction_store import rows_to_frame as 
 from energy_price_forecast.ops.oos_store import OosStoreRow, rows_to_frame
 from scripts.oos_store_job import (
     DAILY_TOPUP_LOOKBACK_DAYS,
+    EARLIEST_BACKFILL_DAY,
     _group_days_by_vintage,
     run_backfill,
     run_daily_topup,
@@ -311,3 +312,36 @@ def test_run_backfill_persists_nwp_store_rows_for_a_day_price_store_already_has(
     mock_write_nwp.assert_called_once()
     assert report.nwp_rows_added == 3  # one row per ProductionType
     assert report.days_attempted == 1
+
+
+def test_run_backfill_never_attempts_the_price_store_before_earliest_backfill_day() -> None:
+    """Real bug found live (spec 7.4.1 Schritt 5, 2026-11-06): passing an
+    NWP-Erstbefüllung --start earlier than EARLIEST_BACKFILL_DAY must not
+    also ask the price-OOS-store to cover those days -- it crashed for
+    real with fit_shape_profile's own "need >= 3 observations" error,
+    since quarter-hourly prices don't exist that far back. The NWP store
+    is still asked for the full range; only the price side is clamped."""
+    early_day = EARLIEST_BACKFILL_DAY - dt.timedelta(days=30)
+    late_day = EARLIEST_BACKFILL_DAY + dt.timedelta(days=1)
+
+    with (
+        patch("scripts.oos_store_job.load_oos_store", return_value=rows_to_frame([])),
+        patch("scripts.oos_store_job.load_nwp_store", return_value=nwp_rows_to_frame([])),
+        patch("scripts.oos_store_job.assemble_price_model_inputs", return_value=pd.DataFrame()),
+        patch("scripts.oos_store_job.read_quarterhourly_prices", return_value=pd.DataFrame()),
+        patch("scripts.oos_store_job.read_weather_runs", return_value=pd.DataFrame()),
+        patch(
+            "scripts.oos_store_job._renewables_predictions_for_group",
+            return_value=pd.DataFrame(),
+        ),
+        patch("scripts.oos_store_job.compute_oos_rows_for_day", return_value=[]) as mock_compute,
+        patch("scripts.oos_store_job.write_oos_store"),
+        patch("scripts.oos_store_job.rows_from_backtest_output", return_value=[]),
+        patch("scripts.oos_store_job.write_nwp_store"),
+    ):
+        report = run_backfill(start=early_day, end=late_day)
+
+    attempted_days = {call.args[3] for call in mock_compute.call_args_list}
+    assert early_day not in attempted_days
+    assert late_day in attempted_days
+    assert report.days_attempted == (late_day - early_day).days + 1  # NWP side covers both

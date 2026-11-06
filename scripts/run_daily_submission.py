@@ -81,9 +81,14 @@ from energy_price_forecast.arena.target_day_fill import (
 from energy_price_forecast.config import PROJECT_ROOT
 from energy_price_forecast.data._weather_cache import CACHE_ROOT, cache_path, read_cached_run
 from energy_price_forecast.data.capacity import (
+    PUBLIC_REGISTRY_ANCHORS_PATH,
     CapacityExtrapolation,
     CapacitySource,
     anchor_table_valid_until,
+)
+from energy_price_forecast.data.capacity_vintages import (
+    vintage_for_target_day,
+    vintage_matching_file,
 )
 from energy_price_forecast.data.weather_client import run_init_for_target_day
 from energy_price_forecast.evaluation.renewables_walkforward import (
@@ -105,6 +110,20 @@ from energy_price_forecast.models.arena_baseline import persistence_forecast
 from energy_price_forecast.models.bridge import expand_to_quarterhour, fit_shape_profile
 from energy_price_forecast.models.lgbm import LGBMForecaster
 from energy_price_forecast.ops import store
+from energy_price_forecast.ops.nwp_reconstruction_store import (
+    frame_for_price_features,
+    load_nwp_store,
+    rows_from_backtest_output,
+)
+from energy_price_forecast.ops.nwp_reconstruction_store import (
+    merge_rows as nwp_merge_rows,
+)
+from energy_price_forecast.ops.nwp_reconstruction_store import (
+    missing_target_days as nwp_missing_target_days,
+)
+from energy_price_forecast.ops.nwp_reconstruction_store import (
+    rows_to_frame as nwp_rows_to_frame,
+)
 from energy_price_forecast.ops.oos_store import LADDER_ROW_NAMES, OOS_MODEL_VERSION, OosStoreRow
 from energy_price_forecast.ops.protocol import (
     SubmissionRecord,
@@ -129,6 +148,14 @@ PAYLOADS_DIR = PROJECT_ROOT / "logs" / "submission_payloads"
 # PAYLOADS_DIR since both challenges build a payload for the same
 # target_day and must not overwrite each other.
 QUANTILE_PAYLOADS_DIR = PROJECT_ROOT / "logs" / "submission_payloads_quantile"
+
+# Spec 7.4.1 section 5.1 -- inside PAYLOADS_DIR so submit.yml's existing
+# ``git add logs/submission_payloads/`` already covers it, no workflow change.
+NWP_LIVE_CHECK_DIR = PAYLOADS_DIR / "nwp"
+
+# Spec 7.4.1 section 6.1 (Probephase) -- same directory-glob reasoning as
+# NWP_LIVE_CHECK_DIR above; removed again at the Umstellung (section 6.3).
+PROBE_STORE_PAYLOADS_DIR = PAYLOADS_DIR / "probe_store"
 
 # The price model's own rolling training window (spec section 5.6, ops/availability_audit.py's
 # existing TRAINING_WINDOW_DAYS).
@@ -239,6 +266,99 @@ def run_renewables_step(
     )
     runtime_seconds = time.monotonic() - t0
     return predictions, runtime_seconds
+
+
+def _renewables_predictions_for_single_day(
+    df: pd.DataFrame, weather: pd.DataFrame, target_day: dt.date, anchors_path: Path
+) -> pd.DataFrame:
+    """One capacity vintage for ``target_day``'s own full walk-forward
+    window (spec 7.4.1 section 3.6/4.7) -- used only by
+    ``run_renewables_step_from_store`` to fill a day missing from the
+    NWP-reconstruction store. Otherwise identical to ``run_renewables_
+    step``'s own body; the real submission path stays on that unmodified
+    function until spec section 6.3's Umstellung."""
+    start, end = renewables_window(target_day)
+    target_hourly = df.loc[start:end, list(TARGET_COLUMNS.values())]
+    run_inits = pd.DatetimeIndex(weather.index.get_level_values("run_init_utc"))
+    weather_window = weather.loc[(run_inits >= start) & (run_inits <= end)]
+    return run_renewables_backtest(
+        target_hourly,
+        weather_window,
+        window="rolling",
+        train_span_days=RENEWABLES_TRAIN_SPAN_DAYS,
+        refit_every=1,
+        objective="l2",
+        source=CapacitySource.PUBLIC_REGISTRY,
+        method=CapacityExtrapolation.LAST_INCREMENT,
+        anchors_path=anchors_path,
+        require_baseline=False,
+    )
+
+
+def run_renewables_step_from_store(
+    df: pd.DataFrame, weather: pd.DataFrame, target_day: dt.date
+) -> tuple[pd.DataFrame, float]:
+    """The store-backed counterpart to ``run_renewables_step`` (spec
+    7.4.1 section 4.7). Reads the NWP-reconstruction store for the days
+    ``build_price_feature_matrix`` actually needs (the price model's own
+    ``PRICE_TRAIN_SPAN_DAYS``-day training window plus ``target_day``
+    itself), computes only whatever is still missing (normally just
+    ``target_day``, occasionally also D-1), and returns the exact same
+    shape ``run_renewables_step`` does -- a drop-in replacement once spec
+    section 6.3's Umstellung happens, not called from the real submission
+    path before that (only the probe path, spec section 6.1, calls this
+    today).
+
+    Grundsatz (spec section 4.7): the store must never be the reason a
+    run aborts. Any problem reading the store, or while computing a
+    missing day, is caught and logged as a WARNING -- never raised -- and
+    falls back to the full, unmodified ``run_renewables_step`` computation.
+    """
+    t0 = time.monotonic()
+    try:
+        nwp_store = load_nwp_store()
+        needed_days = list(
+            pd.date_range(
+                target_day - dt.timedelta(days=PRICE_TRAIN_SPAN_DAYS), target_day, freq="D"
+            ).date
+        )
+        to_compute = nwp_missing_target_days(nwp_store, needed_days)
+    except Exception as exc:
+        logger.warning(
+            "NWP reconstruction store unavailable (%s) -- computing all required days locally",
+            exc,
+        )
+        return run_renewables_step(df, weather, target_day)
+
+    if not to_compute:
+        return frame_for_price_features(nwp_store), time.monotonic() - t0
+
+    try:
+        new_rows = []
+        created_at_utc = pd.Timestamp.now(tz="UTC")
+        for day in sorted(to_compute):
+            vintage_date, anchors_path = vintage_for_target_day(day)
+            predictions = _renewables_predictions_for_single_day(df, weather, day, anchors_path)
+            new_rows.extend(
+                rows_from_backtest_output(
+                    predictions,
+                    target_day=day,
+                    capacity_vintage=vintage_date,
+                    source="daily",
+                    created_at_utc=created_at_utc,
+                )
+            )
+        combined_store, _ = nwp_merge_rows(nwp_store, nwp_rows_to_frame(new_rows))
+        composed = frame_for_price_features(combined_store)
+    except Exception as exc:
+        logger.warning(
+            "NWP reconstruction store read path failed while computing missing day(s) (%s) -- "
+            "falling back to the full computation",
+            exc,
+        )
+        return run_renewables_step(df, weather, target_day)
+
+    return composed, time.monotonic() - t0
 
 
 def _hourly_index_for_local_day(target_day: dt.date) -> pd.DatetimeIndex:
@@ -1096,6 +1216,10 @@ def run_submission_for_day(
                     nwp_group_columns = nwp_group_columns_for_day(
                         target_day, df, renewables_predictions
                     )
+                    # spec 7.4.1 section 5.1 -- pure observability, written whenever the
+                    # reconstruction itself succeeded, independent of which ladder row
+                    # (if any) ends up selected below.
+                    write_nwp_live_check_payload(renewables_predictions, target_day)
 
     ladder = build_ladder(target_day, df, nwp_group_columns=nwp_group_columns)
     last_train_day = fold.train_index.tz_convert(LOCAL_TZ).normalize().max().date()
@@ -1197,6 +1321,10 @@ def run_submission_for_day(
             quarterhourly_forecast, persistence, selected_fills
         )
     payload, challenge = build_arena_payload(quarterhourly_forecast, target_day)
+
+    # spec 7.4.1 section 6.1 (Probephase): pure observability, never affects the
+    # real submission below -- the real payload is already built at this point.
+    run_probe_store_path(df, weather, prices_qh, target_day, fold, selected, quarterhourly_forecast)
 
     plausibility = check_payload_plausibility(
         payload["values"],
@@ -1517,6 +1645,171 @@ def write_payload_to_repo(payload: dict[str, Any], target_day: dt.date) -> Path:
     path = PAYLOADS_DIR / f"{target_day.isoformat()}.json"
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     return path
+
+
+def write_nwp_live_check_payload(
+    renewables_predictions: pd.DataFrame,
+    target_day: dt.date,
+    *,
+    directory: Path | None = None,
+) -> Path | None:
+    """Spec 7.4.1 section 5.1: records the live run's own NWP reconstruction
+    for ``target_day`` -- the per-hour wind/solar MW values plus the
+    weather run and (if it can be determined,
+    ``data/capacity_vintages.py::vintage_matching_file``) which capacity
+    vintage the still-single ``PUBLIC_REGISTRY_ANCHORS_PATH`` file
+    currently corresponds to -- so ``scripts/oos_store_job.py``'s
+    NWP-live-check (section 5.2) can later compare it against what the
+    NWP-reconstruction store independently computes for the same day.
+    One file per target_day, overwritten by a later slot the same day
+    (same convention as ``write_payload_to_repo``); lives inside
+    ``PAYLOADS_DIR`` so ``submit.yml``'s existing commit step already
+    covers it, no workflow change.
+
+    Never raises -- a write failure (or any failure building the payload)
+    is caught and logged as a WARNING, exactly like a missing/unreadable
+    store on the read side (spec section 4.7's "Grundsatz" extended here:
+    the live-check is pure observability, never allowed to affect the
+    real submission).
+
+    ``directory`` defaults to ``None`` and is resolved against the
+    module-level ``NWP_LIVE_CHECK_DIR`` *inside* the function body, not as
+    a bound-at-import-time default argument -- the same trap flagged in
+    ``docs/feedback_dev_workflow.md``: a default argument bound at
+    definition time would silently ignore a test's own
+    ``monkeypatch.setattr(..., "NWP_LIVE_CHECK_DIR", ...)``.
+    """
+    try:
+        resolved_directory = directory if directory is not None else NWP_LIVE_CHECK_DIR
+        valid_time = pd.DatetimeIndex(
+            renewables_predictions.index.get_level_values("valid_time_utc")
+        )
+        run_init = pd.DatetimeIndex(renewables_predictions.index.get_level_values("run_init_utc"))
+        is_target_day = valid_time.tz_convert(LOCAL_TZ).date == target_day
+        day_rows = renewables_predictions.loc[is_target_day]
+        day_valid_time = valid_time[is_target_day]
+        day_run_init = run_init[is_target_day]
+        if len(day_rows) == 0:
+            return None
+
+        capacity_vintage = vintage_matching_file(PUBLIC_REGISTRY_ANCHORS_PATH)
+        hours = {
+            ts.isoformat(): {
+                "wind_onshore_mw": float(mw_won),
+                "wind_offshore_mw": float(mw_woff),
+                "solar_mw": float(mw_solar),
+            }
+            for ts, mw_won, mw_woff, mw_solar in zip(
+                day_valid_time,
+                day_rows["wind_onshore_mw_pred"].to_numpy(),
+                day_rows["wind_offshore_mw_pred"].to_numpy(),
+                day_rows["solar_mw_pred"].to_numpy(),
+                strict=True,
+            )
+        }
+        payload = {
+            "target_day": target_day.isoformat(),
+            "ladder_row": "row1_row2",
+            "weather_run_init_utc": day_run_init[0].isoformat(),
+            "capacity_vintage": capacity_vintage.isoformat() if capacity_vintage else None,
+            "created_at_utc": _utcnow().isoformat(),
+            "hours": hours,
+        }
+        resolved_directory.mkdir(parents=True, exist_ok=True)
+        path = resolved_directory / f"{target_day.isoformat()}.json"
+        path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        return path
+    except Exception as exc:
+        logger.warning("failed to write NWP-live-check payload for %s (%s)", target_day, exc)
+        return None
+
+
+def run_probe_store_path(
+    df: pd.DataFrame,
+    weather: pd.DataFrame,
+    prices_qh: pd.DataFrame,
+    target_day: dt.date,
+    fold: Fold,
+    selected: Candidate,
+    real_quarterhourly_forecast: pd.Series,
+    *,
+    directory: Path | None = None,
+) -> None:
+    """Spec 7.4.1 section 6.1 (Probephase): an additional, shadow
+    computation via the store-backed ``run_renewables_step_from_store``,
+    re-evaluating the SAME selected candidate the real submission used to
+    build a second quarter-hourly forecast -- for comparison only, never
+    used for the real submission. Written to ``PROBE_STORE_PAYLOADS_DIR``
+    in the same payload format as the real one (concrete values, not a
+    diff -- spec section 6.1); the max/mean absolute difference is logged.
+
+    Skipped entirely (no file, no log line) when ``selected`` has no NWP
+    dependency (``base``) -- there is nothing store-backed to compare
+    against, same convention as ``write_nwp_live_check_payload``'s own
+    "kein `base`-Fall" rule (spec section 5.1).
+
+    Never raises -- any failure anywhere in this shadow computation is
+    caught, logged as a WARNING, and never affects the real submission
+    (same Grundsatz as the live-check and the store read path itself).
+    """
+    if not selected.requires_nwp:
+        return
+    try:
+        resolved_directory = directory if directory is not None else PROBE_STORE_PAYLOADS_DIR
+        probe_predictions, _ = run_renewables_step_from_store(df, weather, target_day)
+        probe_matrix, probe_excluded = build_price_feature_matrix(
+            df, probe_predictions, target_day, fold
+        )
+        if target_day in probe_excluded:
+            logger.warning(
+                "probe-store path: NWP reconstruction incomplete for %s itself -- skipped",
+                target_day,
+            )
+            return
+
+        last_train_day = fold.train_index.tz_convert(LOCAL_TZ).normalize().max().date()
+        probe_evaluation = evaluate_ladder_row(
+            selected,
+            df=df,
+            fold=fold,
+            target_day=target_day,
+            row1_row2_matrix=probe_matrix,
+            renewables_predictions=probe_predictions,
+            nwp_usable=True,
+            nwp_unusable_reason=None,
+            last_train_day=last_train_day,
+        )
+        if not probe_evaluation.ok or probe_evaluation.row_matrix is None:
+            logger.warning(
+                "probe-store path: %s not viable against the store reconstruction for %s (%s) "
+                "-- skipped",
+                selected.name,
+                target_day,
+                "; ".join(probe_evaluation.reasons),
+            )
+            return
+
+        probe_forecast, _, _ = fit_predict_expand(df, probe_evaluation.row_matrix, fold, prices_qh)
+        if any(fill.action == "partial_fill" for fill in probe_evaluation.fills):
+            persistence = persistence_forecast(
+                prices_qh["day_ahead_price"], pd.Timestamp(target_day, tz=LOCAL_TZ)
+            )
+            probe_forecast = apply_partial_fill(probe_forecast, persistence, probe_evaluation.fills)
+        probe_payload, _ = build_arena_payload(probe_forecast, target_day)
+
+        diff = (real_quarterhourly_forecast - probe_forecast).abs()
+        logger.info(
+            "probe-store path for %s: max abs diff %.4f, mean abs diff %.4f EUR/MWh",
+            target_day,
+            float(diff.max()),
+            float(diff.mean()),
+        )
+
+        resolved_directory.mkdir(parents=True, exist_ok=True)
+        path = resolved_directory / f"{target_day.isoformat()}.json"
+        path.write_text(json.dumps(probe_payload, indent=2, sort_keys=True), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("probe-store path failed for %s (%s) -- skipped", target_day, exc)
 
 
 def write_quantile_payload_to_repo(payload: dict[str, Any], target_day: dt.date) -> Path:

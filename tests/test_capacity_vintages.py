@@ -12,6 +12,7 @@ from energy_price_forecast.data.capacity_vintages import (
     verify_checksums,
     vintage_for_lauftag,
     vintage_for_target_day,
+    vintage_matching_file,
 )
 
 
@@ -152,3 +153,24 @@ def test_verify_checksums_against_the_real_committed_vintages() -> None:
     spec 7.4.1 section 3.1's "never modified again" promise, checked
     against the real files, not just the logic in isolation."""
     verify_checksums(CAPACITY_ANCHORS_DIR)
+
+
+def test_vintage_matching_file_finds_the_matching_vintage(tmp_path: Path) -> None:
+    vintage_path = _make_vintage(tmp_path, "2026-09-01")
+    identical_copy = tmp_path / "live_single_file.csv"
+    identical_copy.write_bytes(vintage_path.read_bytes())
+
+    assert vintage_matching_file(identical_copy, anchors_dir=tmp_path) == dt.date(2026, 9, 1)
+
+
+def test_vintage_matching_file_returns_none_for_no_match(tmp_path: Path) -> None:
+    _make_vintage(tmp_path, "2026-09-01")
+    drifted = tmp_path / "live_single_file.csv"
+    drifted.write_text("# a different, drifted content\n", encoding="utf-8")
+
+    assert vintage_matching_file(drifted, anchors_dir=tmp_path) is None
+
+
+def test_vintage_matching_file_returns_none_when_path_does_not_exist(tmp_path: Path) -> None:
+    _make_vintage(tmp_path, "2026-09-01")
+    assert vintage_matching_file(tmp_path / "does_not_exist.csv", anchors_dir=tmp_path) is None

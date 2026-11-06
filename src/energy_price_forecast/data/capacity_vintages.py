@@ -78,6 +78,26 @@ def vintage_for_target_day(
     return vintage_for_lauftag(lauftag, anchors_dir=anchors_dir)
 
 
+def vintage_matching_file(
+    path: Path, *, anchors_dir: Path = CAPACITY_ANCHORS_DIR
+) -> dt.date | None:
+    """Which vintage in ``anchors_dir``, if any, has the exact same content
+    as ``path`` (spec 7.4.1 section 5.1/5.2: the NWP-live-check needs to
+    report which vintage the live run's still-single, not-yet-vintage-
+    aware ``PUBLIC_REGISTRY_ANCHORS_PATH`` file corresponds to, before
+    section 6.3's Umstellung switches it to read a vintage directly).
+    Returns ``None`` if ``path`` doesn't exist or matches no known
+    vintage -- itself a meaningful, reportable signal (the live file has
+    already drifted from every known vintage), not an error."""
+    if not path.exists():
+        return None
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    for vintage_date, vintage_path in available_vintages(anchors_dir):
+        if hashlib.sha256(vintage_path.read_bytes()).hexdigest() == digest:
+            return vintage_date
+    return None
+
+
 def verify_checksums(anchors_dir: Path = CAPACITY_ANCHORS_DIR) -> None:
     """Raises if any vintage file in ``anchors_dir`` has changed since it
     was recorded in ``SHA256SUMS``, or has no entry at all (spec 7.4.1

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import logging
 import sys
 import time
@@ -77,6 +78,7 @@ from energy_price_forecast.ops.windows import LOCAL_TZ
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 from scripts.run_daily_submission import (  # noqa: E402
+    NWP_LIVE_CHECK_DIR,
     RENEWABLES_TRAIN_SPAN_DAYS,
     compute_oos_rows_for_day,
     renewables_window,
@@ -186,8 +188,17 @@ def _run(*, target_days: list[dt.date], source: Literal["backfill", "daily"]) ->
     report = BackfillReport()
     t0 = time.monotonic()
 
+    # The price-OOS-store's own range starts no earlier than
+    # EARLIEST_BACKFILL_DAY (quarter-hourly prices/fit_shape_profile's 28-day
+    # window need real data that doesn't exist before it, see that constant's
+    # own docstring) -- independent of how far back target_days reaches for
+    # the NWP store's sake (spec 7.4.1 section 4.5's Erstbefüllung starts
+    # long before EARLIEST_BACKFILL_DAY). A real crash (fit_shape_profile:
+    # "0 observation(s), need >= 3") surfaced this the first time the NWP
+    # Erstbefüllung's own --start was passed straight through to both stores.
     existing_price = load_oos_store()
-    price_to_fill = missing_target_days(existing_price, target_days)
+    price_candidate_days = [d for d in target_days if d >= EARLIEST_BACKFILL_DAY]
+    price_to_fill = missing_target_days(existing_price, price_candidate_days)
 
     existing_nwp = load_nwp_store()
     nwp_to_fill = set(nwp_missing_target_days(existing_nwp, target_days))
@@ -269,6 +280,159 @@ def run_daily_topup(
     return _run(target_days=target_days, source="daily")
 
 
+NWP_LIVE_CHECK_PATH: Final[Path] = PROJECT_ROOT / "logs" / "nwp_live_check.csv"
+
+_NWP_LIVE_CHECK_COLUMNS: Final[tuple[str, ...]] = (
+    "target_day",
+    "capacity_vintage_live",
+    "capacity_vintage_store",
+    "max_abs_diff_wind_onshore_mw",
+    "max_abs_diff_wind_offshore_mw",
+    "max_abs_diff_solar_mw",
+    "status",
+)
+
+# A float-precision guard on the comparison, same role as ops/oos_store.py's
+# _FORECAST_ATOL -- not a tolerance for a genuine, expected divergence.
+_NWP_LIVE_CHECK_ATOL_MW: Final[float] = 1e-3
+
+_SERIES_JSON_KEYS: Final[dict[str, str]] = {
+    "wind_onshore": "wind_onshore_mw",
+    "wind_offshore": "wind_offshore_mw",
+    "solar": "solar_mw",
+}
+
+
+@dataclass(frozen=True)
+class NwpLiveCheckResult:
+    """One target_day's comparison (spec 7.4.1 section 5.2)."""
+
+    target_day: dt.date
+    capacity_vintage_live: str | None
+    capacity_vintage_store: str | None
+    max_abs_diff_wind_onshore_mw: float | None
+    max_abs_diff_wind_offshore_mw: float | None
+    max_abs_diff_solar_mw: float | None
+    status: Literal["equal", "differs", "vintage_mismatch", "store_missing"]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "target_day": self.target_day.isoformat(),
+            "capacity_vintage_live": self.capacity_vintage_live,
+            "capacity_vintage_store": self.capacity_vintage_store,
+            "max_abs_diff_wind_onshore_mw": self.max_abs_diff_wind_onshore_mw,
+            "max_abs_diff_wind_offshore_mw": self.max_abs_diff_wind_offshore_mw,
+            "max_abs_diff_solar_mw": self.max_abs_diff_solar_mw,
+            "status": self.status,
+        }
+
+
+def compare_nwp_live_check_day(
+    live_payload: dict[str, object], nwp_store: pd.DataFrame, target_day: dt.date
+) -> NwpLiveCheckResult:
+    """Compares one day's live-run NWP payload (``write_nwp_live_check_
+    payload``'s own format) against the NWP-reconstruction store. Expected
+    bitgleich after the Umstellung (spec section 6.3) -- both compute the
+    same vintage the same way; a real divergence means the data changed
+    between the two computations, or live/store genuinely disagree."""
+    capacity_vintage_live = live_payload.get("capacity_vintage")
+    store_day = nwp_store.loc[nwp_store["target_day"] == target_day]
+    if store_day.empty:
+        return NwpLiveCheckResult(
+            target_day,
+            capacity_vintage_live if isinstance(capacity_vintage_live, str) else None,
+            None,
+            None,
+            None,
+            None,
+            "store_missing",
+        )
+
+    hours = live_payload.get("hours")
+    hours_dict: dict[str, dict[str, float]] = hours if isinstance(hours, dict) else {}
+    diffs: dict[str, float | None] = {}
+    for production_type, json_key in _SERIES_JSON_KEYS.items():
+        store_series = store_day.loc[store_day["production_type"] == production_type].set_index(
+            "timestamp_utc"
+        )["mw_pred"]
+        live_series = pd.Series(
+            {pd.Timestamp(ts): hour_values[json_key] for ts, hour_values in hours_dict.items()}
+        )
+        if len(live_series):
+            live_series.index = pd.DatetimeIndex(live_series.index).tz_convert("UTC")
+        common = store_series.index.intersection(live_series.index)
+        diffs[production_type] = (
+            float((store_series.loc[common] - live_series.loc[common]).abs().max())
+            if len(common)
+            else None
+        )
+
+    store_vintages = store_day["capacity_vintage"].unique()
+    capacity_vintage_store = store_vintages[0].isoformat() if len(store_vintages) == 1 else None
+
+    status: Literal["equal", "differs", "vintage_mismatch"]
+    if (
+        capacity_vintage_live is not None
+        and capacity_vintage_store is not None
+        and capacity_vintage_live != capacity_vintage_store
+    ):
+        status = "vintage_mismatch"
+    else:
+        known_diffs = [d for d in diffs.values() if d is not None]
+        max_diff = max(known_diffs) if known_diffs else 0.0
+        status = "equal" if max_diff <= _NWP_LIVE_CHECK_ATOL_MW else "differs"
+
+    return NwpLiveCheckResult(
+        target_day,
+        capacity_vintage_live if isinstance(capacity_vintage_live, str) else None,
+        capacity_vintage_store,
+        diffs["wind_onshore"],
+        diffs["wind_offshore"],
+        diffs["solar"],
+        status,
+    )
+
+
+def _already_checked_days(path: Path = NWP_LIVE_CHECK_PATH) -> set[dt.date]:
+    if not path.exists():
+        return set()
+    existing = pd.read_csv(path, usecols=["target_day"])
+    return set(pd.to_datetime(existing["target_day"]).dt.date)
+
+
+def run_nwp_live_check(
+    *,
+    nwp_store: pd.DataFrame,
+    live_dir: Path = NWP_LIVE_CHECK_DIR,
+    output_path: Path = NWP_LIVE_CHECK_PATH,
+) -> list[NwpLiveCheckResult]:
+    """Spec 7.4.1 section 5.2: for every day with both a live NWP-check
+    payload and NWP-store entries, but no comparison row yet, compares
+    the two and appends the result -- never fails the job (spec's own
+    "lässt den Job nie scheitern")."""
+    if not live_dir.exists():
+        return []
+
+    already_checked = _already_checked_days(output_path)
+    results: list[NwpLiveCheckResult] = []
+    for path in sorted(live_dir.glob("*.json")):
+        try:
+            target_day = dt.date.fromisoformat(path.stem)
+        except ValueError:
+            continue
+        if target_day in already_checked:
+            continue
+        live_payload = json.loads(path.read_text(encoding="utf-8"))
+        results.append(compare_nwp_live_check_day(live_payload, nwp_store, target_day))
+
+    if results:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        new_rows = pd.DataFrame([r.to_dict() for r in results])
+        header = not output_path.exists()
+        new_rows.to_csv(output_path, mode="a" if not header else "w", header=header, index=False)
+    return results
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -309,6 +473,14 @@ def main() -> int:
         ", ".join(d.isoformat() for d in report.fully_skipped_days[:10]),
         report.runtime_seconds,
     )
+
+    # spec 7.4.1 section 5.2: pure observability, must never fail the job.
+    try:
+        live_check_results = run_nwp_live_check(nwp_store=load_nwp_store())
+        logger.info("NWP live-check: %d new day(s) compared", len(live_check_results))
+    except Exception as exc:
+        logger.warning("NWP live-check failed (%s) -- skipped, not fatal", exc)
+
     return 0
 
 
