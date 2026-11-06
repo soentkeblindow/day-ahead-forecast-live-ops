@@ -99,13 +99,21 @@ jobs:
           # an empty no-op (the same lesson weather_run_arrival_probe.yml's
           # own commit step already encodes) -- each file is guarded on its
           # own, since one script can succeed while the other's own file
-          # still doesn't exist yet.
+          # still doesn't exist yet. logs/nwp_reconstruction_store.csv and
+          # logs/nwp_live_check.csv (spec 7.4.1 section 4.6, Teil B) follow
+          # the same per-file guard -- the only workflow change in that step.
           paths=""
           if [ -f logs/oos_store.csv ]; then
             paths="$paths logs/oos_store.csv"
           fi
           if [ -f logs/oos_store_parity_check.csv ]; then
             paths="$paths logs/oos_store_parity_check.csv"
+          fi
+          if [ -f logs/nwp_reconstruction_store.csv ]; then
+            paths="$paths logs/nwp_reconstruction_store.csv"
+          fi
+          if [ -f logs/nwp_live_check.csv ]; then
+            paths="$paths logs/nwp_live_check.csv"
           fi
           if [ -z "$paths" ]; then
             echo "Neither file exists yet -- nothing to commit."

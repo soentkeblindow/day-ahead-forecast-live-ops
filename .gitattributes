@@ -1,0 +1,10 @@
+# The capacity-anchor vintage files are checksummed (SHA256SUMS, spec
+# 7.4.1 section 3.1: "eine Datei, die einmal da ist, wird nie mehr
+# verändert"). Without a fixed line ending, a plain checkout on a machine
+# with core.autocrlf=true (the default on this project's Windows dev box)
+# converts LF -> CRLF, which changes the on-disk bytes -- and therefore
+# the checksum -- without any real content change, on every checkout.
+# Forcing LF here makes the checksum stable across platforms and
+# checkout settings, not just on one developer's machine.
+data/capacity_anchors/*.csv text eol=lf
+data/capacity_anchors/SHA256SUMS text eol=lf
