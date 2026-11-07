@@ -303,7 +303,20 @@ def _renewables_predictions_for_single_day(
     different job of producing the price model's *entire* 90-day
     training window at once) -- used only by ``run_renewables_step_
     from_store`` to fill a day missing from the NWP-reconstruction store,
-    normally just ``target_day`` itself."""
+    normally just ``target_day`` itself.
+
+    ``keep_rows_for=target_day`` (same as ``run_renewables_step``'s own
+    call -- docs/sprint6_fix_future_target_day.md section 3.3) matters
+    far more here than there: a genuine future delivery day has no real
+    14.1.D label yet, so without it the walk-forward's own availability
+    filter drops target_day entirely. In the wide ``run_renewables_step``
+    window that is one dropped fold among ~90 others that still succeed.
+    Here it is the ONLY requested fold -- omitting this argument (a real
+    bug found 2026-11-07, pre-existing but invisible until the window was
+    narrowed to one day) left 0 folds usable, which
+    ``run_renewables_backtest`` treats as an error, defeating the whole
+    point of this function by falling back to the full computation on
+    every single live run."""
     start, end = single_day_renewables_window(target_day)
     target_hourly = df.loc[start:end, list(TARGET_COLUMNS.values())]
     run_inits = pd.DatetimeIndex(weather.index.get_level_values("run_init_utc"))
@@ -317,6 +330,7 @@ def _renewables_predictions_for_single_day(
         objective="l2",
         source=CapacitySource.PUBLIC_REGISTRY,
         method=CapacityExtrapolation.LAST_INCREMENT,
+        keep_rows_for=target_day,
         anchors_path=anchors_path,
         require_baseline=False,
     )

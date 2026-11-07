@@ -285,3 +285,29 @@ def test_renewables_predictions_for_single_day_slices_the_narrow_window_not_the_
     assert target_hourly.index.min() == expected_start
     assert target_hourly.index.max() == expected_end
     assert target_hourly.index.min() > full_start
+
+
+def test_renewables_predictions_for_single_day_keeps_the_unlabeled_target_day() -> None:
+    """Second regression test for the 2026-11-07 bug, found while verifying
+    the fix above live: ``_renewables_predictions_for_single_day`` must
+    pass ``keep_rows_for=target_day`` to ``run_renewables_backtest``, same
+    as ``run_renewables_step``'s own call -- a genuine future delivery day
+    has no real 14.1.D label yet, so without this the walk-forward's own
+    availability filter drops target_day entirely. In the old, wide
+    window that was one dropped fold among ~90 that still succeeded; in
+    the new narrow (single-fold) window it is the ONLY fold, so omitting
+    this argument left 0 usable folds -- which run_renewables_backtest
+    treats as an error -- and silently fell back to the full, slow
+    computation on every real run, defeating the point of the fix above.
+    """
+    df, weather = _wide_df_and_weather(_TARGET_DAY)
+
+    with patch(
+        "scripts.run_daily_submission.run_renewables_backtest", return_value=pd.DataFrame()
+    ) as mock_backtest:
+        _renewables_predictions_for_single_day(
+            df, weather, _TARGET_DAY, Path("public_registry_2026-09-01.csv")
+        )
+
+    mock_backtest.assert_called_once()
+    assert mock_backtest.call_args.kwargs["keep_rows_for"] == _TARGET_DAY
