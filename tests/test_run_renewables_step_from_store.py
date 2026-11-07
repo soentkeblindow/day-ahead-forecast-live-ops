@@ -22,7 +22,15 @@ from energy_price_forecast.ops.nwp_reconstruction_store import (
     frame_for_price_features,
     rows_to_frame,
 )
-from scripts.run_daily_submission import PRICE_TRAIN_SPAN_DAYS, run_renewables_step_from_store
+from scripts.run_daily_submission import (
+    PRICE_TRAIN_SPAN_DAYS,
+    RENEWABLES_TRAIN_SPAN_DAYS,
+    TARGET_COLUMNS,
+    _renewables_predictions_for_single_day,
+    renewables_window,
+    run_renewables_step_from_store,
+    single_day_renewables_window,
+)
 
 _TARGET_DAY = dt.date(2026, 7, 15)
 _VINTAGE = dt.date(2026, 9, 1)
@@ -221,3 +229,59 @@ def test_an_uncomputable_missing_day_returns_an_incomplete_frame_not_a_fallback(
     target_hours = _hourly_utc_index_for_local_day(_TARGET_DAY)
     present_valid_times = composed.index.get_level_values("valid_time_utc")
     assert not any(h in present_valid_times for h in target_hours)
+
+
+def _wide_df_and_weather(target_day: dt.date) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A df/weather pair wide enough to cover both ``renewables_window``
+    and ``single_day_renewables_window`` for ``target_day`` -- lets a
+    test tell which of the two ``_renewables_predictions_for_single_day``
+    actually slices by."""
+    full_start, full_end = renewables_window(target_day)
+    hourly_index = pd.date_range(full_start - pd.Timedelta(days=1), full_end, freq="h")
+    df = pd.DataFrame({col: 0.0 for col in TARGET_COLUMNS.values()}, index=hourly_index)
+    run_inits = pd.date_range(full_start - pd.Timedelta(days=1), full_end, freq="D")
+    weather_index = pd.MultiIndex.from_arrays(
+        [run_inits, run_inits], names=["run_init_utc", "valid_time_utc"]
+    )
+    weather = pd.DataFrame({"dummy": 0.0}, index=weather_index)
+    return df, weather
+
+
+def test_single_day_window_is_narrower_than_the_full_renewables_window() -> None:
+    """``single_day_renewables_window`` must drop exactly
+    ``renewables_window``'s extra ``PRICE_TRAIN_SPAN_DAYS`` of history --
+    that offset exists only so ``run_renewables_step`` can produce the
+    price model's entire 90-day training window in one call; filling a
+    single day missing from the NWP-reconstruction store never needs it."""
+    full_start, full_end = renewables_window(_TARGET_DAY)
+    single_start, single_end = single_day_renewables_window(_TARGET_DAY)
+
+    assert single_end == full_end
+    assert single_start - full_start == pd.Timedelta(days=PRICE_TRAIN_SPAN_DAYS)
+    assert full_end - single_start == pd.Timedelta(days=RENEWABLES_TRAIN_SPAN_DAYS)
+
+
+def test_renewables_predictions_for_single_day_slices_the_narrow_window_not_the_full_one() -> None:
+    """Regression test for the 2026-11-07 bug: ``_renewables_predictions_
+    for_single_day`` used to call ``renewables_window`` directly, so
+    filling ONE missing store day silently re-ran the full ~90-fold
+    walk-forward meant for ``run_renewables_step``'s own, different job --
+    an As-of-Lauf measured this roughly doubling real submission runtime
+    even with a fully caught-up store. This pins the actual
+    ``run_renewables_backtest`` call to the narrow window."""
+    df, weather = _wide_df_and_weather(_TARGET_DAY)
+    expected_start, expected_end = single_day_renewables_window(_TARGET_DAY)
+    full_start, _ = renewables_window(_TARGET_DAY)
+
+    with patch(
+        "scripts.run_daily_submission.run_renewables_backtest", return_value=pd.DataFrame()
+    ) as mock_backtest:
+        _renewables_predictions_for_single_day(
+            df, weather, _TARGET_DAY, Path("public_registry_2026-09-01.csv")
+        )
+
+    mock_backtest.assert_called_once()
+    target_hourly = mock_backtest.call_args.args[0]
+    assert target_hourly.index.min() == expected_start
+    assert target_hourly.index.max() == expected_end
+    assert target_hourly.index.min() > full_start

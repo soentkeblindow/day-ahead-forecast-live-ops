@@ -221,6 +221,32 @@ def renewables_window(target_day: dt.date) -> tuple[pd.Timestamp, pd.Timestamp]:
     return start, end
 
 
+def single_day_renewables_window(target_day: dt.date) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """The [start, end] UTC window needed to reconstruct ``target_day``
+    ALONE (spec 7.4.1 section 4.7's "nur die fehlenden Tage, nicht alles
+    neu") -- RENEWABLES_TRAIN_SPAN_DAYS of training history plus
+    target_day itself, deliberately NOT ``renewables_window``'s extra
+    PRICE_TRAIN_SPAN_DAYS offset (that offset exists so one
+    ``run_renewables_backtest`` call can produce the price model's entire
+    90-day training window's worth of days at once -- the right tool for
+    ``run_renewables_step``'s full recomputation, but wrong here: filling
+    one day missing from the NWP-reconstruction store only ever needs that
+    one day's own fold).
+
+    A real bug found 2026-11-07: ``_renewables_predictions_for_single_day``
+    used to call ``renewables_window`` directly, so "filling one missing
+    day" silently re-ran the full ~90-fold walk-forward meant for the
+    *entire* live recomputation, then discarded 90 of the 91 computed
+    days -- an As-of-Lauf measured this roughly doubling real submission
+    runtime even with a fully caught-up store (two full walk-forwards
+    back to back: the real one and the probe path's redundant one).
+    """
+    _, next_local_day_start = local_day_bounds(target_day)
+    end = next_local_day_start.tz_convert("UTC") - pd.Timedelta(hours=1)
+    start = end - pd.Timedelta(days=RENEWABLES_TRAIN_SPAN_DAYS)
+    return start, end
+
+
 def run_renewables_step(
     df: pd.DataFrame, weather: pd.DataFrame, target_day: dt.date
 ) -> tuple[pd.DataFrame, float]:
@@ -271,13 +297,14 @@ def run_renewables_step(
 def _renewables_predictions_for_single_day(
     df: pd.DataFrame, weather: pd.DataFrame, target_day: dt.date, anchors_path: Path
 ) -> pd.DataFrame:
-    """One capacity vintage for ``target_day``'s own full walk-forward
-    window (spec 7.4.1 section 3.6/4.7) -- used only by
-    ``run_renewables_step_from_store`` to fill a day missing from the
-    NWP-reconstruction store. Otherwise identical to ``run_renewables_
-    step``'s own body; the real submission path stays on that unmodified
-    function until spec section 6.3's Umstellung."""
-    start, end = renewables_window(target_day)
+    """``target_day`` alone's own single-fold walk-forward window (spec
+    7.4.1 section 3.6/4.7, ``single_day_renewables_window`` -- NOT
+    ``renewables_window``, which exists for ``run_renewables_step``'s own
+    different job of producing the price model's *entire* 90-day
+    training window at once) -- used only by ``run_renewables_step_
+    from_store`` to fill a day missing from the NWP-reconstruction store,
+    normally just ``target_day`` itself."""
+    start, end = single_day_renewables_window(target_day)
     target_hourly = df.loc[start:end, list(TARGET_COLUMNS.values())]
     run_inits = pd.DatetimeIndex(weather.index.get_level_values("run_init_utc"))
     weather_window = weather.loc[(run_inits >= start) & (run_inits <= end)]
