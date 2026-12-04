@@ -1535,7 +1535,7 @@ def test_deadline_overdue_still_warns() -> None:
 def test_default_deadline_table_has_the_trigger_pat_entry() -> None:
     names = [d.name for d in store.DEADLINE_TABLE]
     assert names == ["trigger_pat_expiry"]
-    assert store.DEADLINE_TABLE[0].date_utc == "2026-12-07"
+    assert store.DEADLINE_TABLE[0].date_utc == "2027-03-04"
 
 
 # ---------------------------------------------------------------------------

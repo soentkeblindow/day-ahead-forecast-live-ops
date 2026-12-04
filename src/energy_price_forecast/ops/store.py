@@ -1377,7 +1377,7 @@ class Deadline:
 DEADLINE_TABLE: Final[tuple[Deadline, ...]] = (
     Deadline(
         name="trigger_pat_expiry",
-        date_utc="2026-12-07",
+        date_utc="2027-03-04",
         note=(
             "Fine-grained PAT for ops/trigger/ (secret GITHUB_DISPATCH_TOKEN) expires -- "
             "rotate per ops/trigger/README.md, section 'Rotating the token'."
