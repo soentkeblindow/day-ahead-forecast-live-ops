@@ -13,29 +13,37 @@ A day-ahead model is easy to make look good in a backtest: the information actua
 
 ## Current status
 
-As of 2026-10-21, [Energy Arena leaderboard](https://energy-arena.org/leaderboard), Point Forecast DE-LU, rolling 30-day window. The Arena scores results separately by information cutoff (how much lead time the forecast had before the D-1 12:00 gate closure) — this project's own fallback ladder exists because of exactly that distinction (see [The information-set problem](#the-information-set-problem) below):
+As of 2026-12-17, [Energy Arena leaderboard](https://energy-arena.org/leaderboard), Point Forecast DE-LU, rolling 90-day window. The Arena scores results separately by information cutoff (how much lead time the forecast had before the D-1 12:00 gate closure) — this project's own fallback ladder exists because of exactly that distinction (see [The information-set problem](#the-information-set-problem) below):
 
 | Information cutoff | RMSE (EUR/MWh) | Rank | Participants |
 |---|---|---|---|
-| D-1, 10:00 | 28.54 | 6 | 20 |
-| D-1, 11:00 | 31.67 | 4 | 22 |
-| D-1, 12:00 (gate closure) | 28.79 | 7 | 28 |
+| D-1, 10:00 | 39.44 | 5 | 43 |
+| D-1, 11:00 | 35.77 | 4 | 47 |
+| D-1, 12:00 (gate closure) | 34.1 | 10 | 53 |
 
-All three are well ahead of the Arena's own persistence baseline — 45.27 EUR/MWh measured historically over the full backtest window (see [Fallback ladder](#fallback-ladder) below), 53.4 EUR/MWh over this same rolling 30-day window — and not at the top of the board. A **30-day rolling window** is far more stable than the 7-day snapshot this section previously reported, but it still moves daily — read this as a status check, **not a final result**.
+All three are well ahead of the Arena's own persistence baseline — 45.27 EUR/MWh measured historically over the full backtest window (see [Fallback ladder](#fallback-ladder) below) — and not at the top of the board. This is a rolling window, not a final result — it still moves daily.
 
-**Operational record**, delivery days 19 Sep to 22 Oct 2026 (from [`logs/submissions.jsonl`](logs/submissions.jsonl)):
+The Quantile Forecast track (Challenge 8, 5 quantiles) is scored separately by WIS (Weighted Interval Score), rolling 30-day window:
+
+| Information cutoff | WIS | Rank | Participants |
+|---|---|---|---|
+| D-1, 10:00 | 21.64 | 3 | 23 |
+| D-1, 11:00 | 19.93 | 4 | 30 |
+| D-1, 12:00 (gate closure) | 19.74 | 15 | 36 |
+
+Quantiles come from a Filtered-Historical-Simulation-style conformal step (`arena/quantile_step.py`) over a 180-day pool of out-of-sample residuals, kept current by the OOS-Store (`scripts/oos_store_job.py`, committed at [`logs/oos_store.csv`](logs/oos_store.csv)) — not a second, separately-trained model.
+
+**Operational record**, delivery days 19 Sep to 18 Dec 2026 (from [`logs/submissions.jsonl`](logs/submissions.jsonl)):
 
 | | Delivery days |
 |---|---|
-| Submitted | 32 of 34 |
+| Submitted | 89 of 91 |
 | ... with the single model used before the fallback ladder (until 27 Sep) | 8 |
-| ... with ladder rank 1 `core_gas` (since 29 Sep) | 23 |
-| ... with ladder rank 2 `core_gas_loadpatch` | 1 |
+| ... with ladder rank 1 `core_gas` (since 29 Sep) | 79 |
+| ... with ladder rank 2 `core_gas_loadpatch` | 2 |
 | Not submitted | 2: 21 Sep, a deliberate silence after a real ENTSO-E data gap (the run refused to submit on incomplete inputs); 28 Sep, a `ModuleNotFoundError` in production: after a change, a workflow script could not be imported under the runner's real `sys.path`, which the tests did not cover. Closed by [`test_workflow_script_entrypoints.py`](#tests-worth-reading). |
 
-On every ladder day, rank 2 was submitted first, because the morning slots run before the ENTSO-E load forecast is published. On 23 of 24 days a later rank-1 run replaced it, which is exactly what the ladder and its downgrade protection are for.
-
-**Known issue since mid-October 2026:** the forecast gets the daily shape right but under-forecasts the price level. The main cause is the gas price rising above the range of the 90-day training window, which a tree model cannot extrapolate. The analysis, a candidate fix and its limits are in the research repository: [autumn 2026 findings](https://github.com/soentkeblindow/energy-price-forecast-risk-validation/blob/main/outputs/autumn_2026_findings.md).
+On 80 of 81 ladder-era days, rank 2 was submitted first, because the morning slots run before the ENTSO-E load forecast is published; a later rank-1 run replaced it on 78 of those, which is exactly what the ladder and its downgrade protection are for.
 
 ## How it works
 
@@ -84,7 +92,6 @@ Roughly 1,050 tests exist; the count itself isn't the point. These are the ones 
 
 - **Hourly model plus a shape profile, not a native quarter-hourly model.** The bridge architecture measurably beats both the Arena baseline and a flat (non-shaped) expansion, but a model trained natively on quarter-hourly data is future work, not this repository.
 - **GitHub Actions' own `schedule:` trigger proved unreliable enough in measured practice — delays well past the Arena's gate closure, not an occasional edge case — that an external Cloudflare Worker drives the daily jobs instead.**
-- **The quantile/probabilistic track (WIS) is not live.** Only the point-forecast (RMSE) track is currently submitted.
 - Several candidate-ladder limits (a multi-week Similar-Day-Patch escalation, a combined training-window-plus-patch outage) are deliberately left unmeasured — the margin to the next fallback row is wide enough that measuring them has low value for the cost of building the measurement.
 
 ## Data sources and licensing
