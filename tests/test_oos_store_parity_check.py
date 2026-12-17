@@ -13,13 +13,16 @@ import pandas as pd
 
 from energy_price_forecast.ops.oos_store import OosStoreRow, rows_to_frame
 from scripts.oos_store_parity_check import (
-    HALTEPUNKT_MAD_THRESHOLD_EUR_PER_MWH,
-    HALTEPUNKT_MIN_OFFENDING_DAYS,
+    HALTEPUNKT_TIERS,
     PARITY_CHECK_START_DAY,
     compare_day,
     real_submitted_rows,
     run_parity_check,
 )
+
+_TIER_0_THRESHOLD, _TIER_0_MAX_ALLOWED = HALTEPUNKT_TIERS[0]
+_TIER_1_THRESHOLD, _TIER_1_MAX_ALLOWED = HALTEPUNKT_TIERS[1]
+_TIER_2_THRESHOLD, _TIER_2_MAX_ALLOWED = HALTEPUNKT_TIERS[2]
 
 _START = PARITY_CHECK_START_DAY
 
@@ -168,10 +171,11 @@ def test_run_parity_check_passes_on_exact_matches(tmp_path: Path) -> None:
     assert haltepunkt_triggered is False
 
 
-def test_run_parity_check_triggers_the_haltepunkt_on_more_than_a_handful_of_bad_days(
-    tmp_path: Path,
-) -> None:
-    n_bad_days = HALTEPUNKT_MIN_OFFENDING_DAYS + 1
+def _write_bad_days(
+    tmp_path: Path, n_bad_days: int, diff: float
+) -> tuple[Path, Path, pd.DataFrame]:
+    """Writes ``n_bad_days`` submitted days, each off from its OOS-store
+    row by exactly ``diff`` EUR/MWh on every quarter-hour."""
     submissions_log = tmp_path / "submissions.jsonl"
     payloads_dir = tmp_path / "payloads"
     payloads_dir.mkdir()
@@ -181,14 +185,25 @@ def test_run_parity_check_triggers_the_haltepunkt_on_more_than_a_handful_of_bad_
     for i in range(n_bad_days):
         day = _START + dt.timedelta(days=i)
         store_values = [50.0] * 96
-        payload_values = [50.0 + HALTEPUNKT_MAD_THRESHOLD_EUR_PER_MWH + 1.0] * 96
+        payload_values = [50.0 + diff] * 96
         frames.extend(_oos_rows(day, "core_gas", store_values))
         lines.append(json.dumps(_record(day, "core_gas")))
         (payloads_dir / f"{day.isoformat()}.json").write_text(
             json.dumps(_payload(day, payload_values)), encoding="utf-8"
         )
     submissions_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    oos_store = rows_to_frame(frames)
+    return submissions_log, payloads_dir, rows_to_frame(frames)
+
+
+def test_run_parity_check_triggers_the_haltepunkt_on_more_than_a_handful_of_bad_days(
+    tmp_path: Path,
+) -> None:
+    # One EUR/MWh over the tier-0 threshold, well under tier 1's -- only
+    # tier 0's own tolerance is in play.
+    n_bad_days = _TIER_0_MAX_ALLOWED + 1
+    submissions_log, payloads_dir, oos_store = _write_bad_days(
+        tmp_path, n_bad_days, _TIER_0_THRESHOLD + 1.0
+    )
 
     results, haltepunkt_triggered = run_parity_check(
         submissions_log=submissions_log,
@@ -202,24 +217,10 @@ def test_run_parity_check_triggers_the_haltepunkt_on_more_than_a_handful_of_bad_
 
 
 def test_run_parity_check_does_not_trigger_at_exactly_the_boundary_count(tmp_path: Path) -> None:
-    n_bad_days = HALTEPUNKT_MIN_OFFENDING_DAYS  # exactly at the boundary, not over it
-    submissions_log = tmp_path / "submissions.jsonl"
-    payloads_dir = tmp_path / "payloads"
-    payloads_dir.mkdir()
-
-    frames = []
-    lines = []
-    for i in range(n_bad_days):
-        day = _START + dt.timedelta(days=i)
-        store_values = [50.0] * 96
-        payload_values = [50.0 + HALTEPUNKT_MAD_THRESHOLD_EUR_PER_MWH + 1.0] * 96
-        frames.extend(_oos_rows(day, "core_gas", store_values))
-        lines.append(json.dumps(_record(day, "core_gas")))
-        (payloads_dir / f"{day.isoformat()}.json").write_text(
-            json.dumps(_payload(day, payload_values)), encoding="utf-8"
-        )
-    submissions_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    oos_store = rows_to_frame(frames)
+    n_bad_days = _TIER_0_MAX_ALLOWED  # exactly at the boundary, not over it
+    submissions_log, payloads_dir, oos_store = _write_bad_days(
+        tmp_path, n_bad_days, _TIER_0_THRESHOLD + 1.0
+    )
 
     _, haltepunkt_triggered = run_parity_check(
         submissions_log=submissions_log,
@@ -229,6 +230,55 @@ def test_run_parity_check_does_not_trigger_at_exactly_the_boundary_count(tmp_pat
     )
 
     assert haltepunkt_triggered is False
+
+
+def test_run_parity_check_tolerates_a_single_day_over_the_middle_tier(tmp_path: Path) -> None:
+    # Over tier 1's threshold but within its own n=1 tolerance (and also
+    # within tier 0's own n=3, since every tier-1-offending day is by
+    # construction also tier-0-offending).
+    submissions_log, payloads_dir, oos_store = _write_bad_days(tmp_path, 1, _TIER_1_THRESHOLD + 1.0)
+
+    _, haltepunkt_triggered = run_parity_check(
+        submissions_log=submissions_log,
+        payloads_dir=payloads_dir,
+        oos_store=oos_store,
+        start_day=_START,
+    )
+
+    assert haltepunkt_triggered is False
+
+
+def test_run_parity_check_triggers_on_a_second_day_over_the_middle_tier(tmp_path: Path) -> None:
+    n_bad_days = _TIER_1_MAX_ALLOWED + 1
+    submissions_log, payloads_dir, oos_store = _write_bad_days(
+        tmp_path, n_bad_days, _TIER_1_THRESHOLD + 1.0
+    )
+
+    _, haltepunkt_triggered = run_parity_check(
+        submissions_log=submissions_log,
+        payloads_dir=payloads_dir,
+        oos_store=oos_store,
+        start_day=_START,
+    )
+
+    assert haltepunkt_triggered is True
+
+
+def test_run_parity_check_triggers_immediately_on_a_single_day_over_the_top_tier(
+    tmp_path: Path,
+) -> None:
+    # Tier 2 tolerates zero days -- a single day over it must trigger on
+    # its own, regardless of tiers 0/1.
+    submissions_log, payloads_dir, oos_store = _write_bad_days(tmp_path, 1, _TIER_2_THRESHOLD + 1.0)
+
+    _, haltepunkt_triggered = run_parity_check(
+        submissions_log=submissions_log,
+        payloads_dir=payloads_dir,
+        oos_store=oos_store,
+        start_day=_START,
+    )
+
+    assert haltepunkt_triggered is True
 
 
 def test_run_parity_check_excludes_a_missing_payload_day_from_the_haltepunkt_count(
