@@ -92,5 +92,6 @@ target_day,ladder_row,n_matched_timestamps,mean_abs_diff,max_abs_diff,note
 2026-12-26,core_gas,96,1.3764795634651439,2.971866225499909,
 2026-12-27,core_gas,96,1.0766371570795972,2.6785826696858237,
 2026-12-28,core_gas,96,2.0895565206578293,5.744275766315781,
-2026-12-29,core_gas,0,,,no OOS-store row for this ladder_row/day
+2026-12-29,core_gas,96,1.4714432431262887,4.800946142033325,
 2026-12-30,core_gas,0,,,no OOS-store row for this ladder_row/day
+2026-12-31,core_gas,0,,,no OOS-store row for this ladder_row/day
